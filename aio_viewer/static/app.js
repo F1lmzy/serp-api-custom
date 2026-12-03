@@ -327,7 +327,14 @@ function renderDomains(row) {
   }
 }
 
-function renderResponse(row) {
+function activeTabName() {
+  for (const view of RESPONSE_TABS) {
+    if ($(view + "-tab").getAttribute("aria-selected") === "true") return view;
+  }
+  return "preview";
+}
+function renderResponse(row, { preserveTab = false } = {}) {
+  const currentTab = preserveTab ? activeTabName() : "preview";
   closeComparison(false);
   state.row = row;
   $("sources-dialog").close();
@@ -376,9 +383,9 @@ function renderResponse(row) {
   if (!results.length) $("organic-results").append(element("p", "muted", "No organic results were saved for this response."));
   $("organic-title").textContent = `Search results · ${results.length}`;
   renderDomains(row);
-  $("json-scope").value = "response";
+  if (!preserveTab) $("json-scope").value = "response";
   renderJSON();
-  switchTab("preview");
+  switchTab(currentTab);
 }
 async function selectRecord(row, button) {
   closeComparison(false);
@@ -704,5 +711,394 @@ document.addEventListener("keydown", (event) => {
 });
 $("sources-close").addEventListener("click", () => $("sources-dialog").close());
 $("mobile-sources").addEventListener("click", () => showSources(state.references));
+
+// Live search panel (progressively enhanced when /api/live/status reports enabled).
+const LIVE_TOKEN_KEY = "live_scrape_token";
+const LIVE_STAGE_LABELS = {
+  queued: "Queued",
+  navigating: "Opening Google…",
+  challenge: "Solving challenge…",
+  waiting_aio: "Waiting for AI Overview…",
+  extracting: "Extracting results…",
+  saving: "Saving capture…",
+  resolving_links: "Resolving redirect links in background…",
+  done: "Done",
+  error: "Error",
+  cancelled: "Cancelled",
+};
+const live = {
+  enabled: false,
+  status: null,
+  panelOpen: false,
+  job: null,
+  renderedReadyJobId: null,
+  recent: [],
+  pollTimer: null,
+  statusTimer: null,
+  elapsedTimer: null,
+};
+
+function liveToken() {
+  try { return sessionStorage.getItem(LIVE_TOKEN_KEY) || ""; } catch { return ""; }
+}
+function setLiveToken(value) {
+  try {
+    if (value) sessionStorage.setItem(LIVE_TOKEN_KEY, value);
+    else sessionStorage.removeItem(LIVE_TOKEN_KEY);
+  } catch {}
+}
+function clearLiveTimers() {
+  if (live.pollTimer) { clearTimeout(live.pollTimer); live.pollTimer = null; }
+  if (live.elapsedTimer) { clearInterval(live.elapsedTimer); live.elapsedTimer = null; }
+}
+function setLivePanelOpen(open) {
+  live.panelOpen = open;
+  $("live-panel").hidden = !open;
+  $("live-toggle").setAttribute("aria-expanded", String(open));
+  if (open) syncLiveAuthUI();
+}
+function showUnlockError(message) {
+  $("live-unlock-error").textContent = message || "";
+  $("live-unlock-error").hidden = !message;
+}
+function syncLiveAuthUI() {
+  const unlocked = Boolean(liveToken());
+  $("live-unlock-form").hidden = unlocked;
+  $("live-search-form").hidden = !unlocked;
+  $("live-lock").hidden = !unlocked;
+  $("live-recent").hidden = !unlocked || !live.recent.length;
+  if (!unlocked) {
+    $("live-progress").hidden = true;
+    $("live-resolving-banner").hidden = true;
+  }
+}
+function renderLiveStatusBadge(data) {
+  live.status = data;
+  const badge = $("live-status-badge");
+  badge.classList.remove("online", "busy", "offline");
+  if (data.worker_online && data.worker_status === "busy") {
+    badge.classList.add("busy");
+    badge.textContent = "Live: Busy";
+  } else if (data.worker_online) {
+    badge.classList.add("online");
+    badge.textContent = "Live: Online";
+  } else {
+    badge.classList.add("offline");
+    badge.textContent = "Live: Offline";
+  }
+  const hint = $("live-worker-hint");
+  if (!data.worker_online) {
+    hint.textContent = "Local scraper container is offline.";
+  } else if (data.active_jobs > 0) {
+    hint.textContent = `${data.active_jobs} active job${data.active_jobs === 1 ? "" : "s"} in queue.`;
+  } else {
+    hint.textContent = "";
+  }
+}
+async function refreshLiveStatus() {
+  try {
+    const response = await fetch("/api/live/status", { cache: "no-store", credentials: "same-origin", redirect: "error" });
+    if (!response.ok || !response.headers.get("Content-Type")?.includes("application/json")) return null;
+    const data = await response.json();
+    if (!data || !data.enabled) return null;
+    renderLiveStatusBadge(data);
+    return data;
+  } catch {
+    return null;
+  }
+}
+async function liveFetch(path, { method = "GET", body = null } = {}) {
+  const token = liveToken();
+  if (!token) {
+    syncLiveAuthUI();
+    throw new Error("Unlock live search first.");
+  }
+  const headers = { Authorization: `Bearer ${token}` };
+  const init = { method, headers, cache: "no-store", credentials: "same-origin", redirect: "error" };
+  if (body !== null) {
+    headers["Content-Type"] = "application/json";
+    init.body = JSON.stringify(body);
+  }
+  let response;
+  try {
+    response = await fetch(path, init);
+  } catch {
+    throw new Error("Could not reach the viewer. Check your connection and try again.");
+  }
+  if (!response.headers.get("Content-Type")?.includes("application/json")) {
+    throw new Error("The viewer returned an unexpected response. Refresh the page and try again.");
+  }
+  const data = await response.json();
+  if (response.status === 401) {
+    setLiveToken("");
+    clearLiveTimers();
+    live.job = null;
+    live.recent = [];
+    syncLiveAuthUI();
+    showUnlockError("Invalid or expired live scrape token. Please unlock again.");
+    const err = new Error("Invalid or expired live scrape token.");
+    err.authFailed = true;
+    throw err;
+  }
+  if (!response.ok) throw new Error(data.error || "Live scrape request failed.");
+  return data;
+}
+function updateElapsedText() {
+  if (!live.job?.created_at) return;
+  const started = Date.parse(live.job.created_at);
+  if (!Number.isFinite(started)) return;
+  const end = live.job.completed_at ? Date.parse(live.job.completed_at) : Date.now();
+  const seconds = Math.max(0, Math.floor((end - started) / 1000));
+  $("live-elapsed").textContent = `${seconds}s`;
+}
+function renderLiveProgress(job) {
+  live.job = job;
+  if (!job) {
+    $("live-progress").hidden = true;
+    $("live-resolving-banner").hidden = true;
+    clearLiveTimers();
+    return;
+  }
+  $("live-progress").hidden = false;
+  $("live-stage-text").textContent = LIVE_STAGE_LABELS[job.stage] || LIVE_STAGE_LABELS[job.status] || job.status;
+  $("live-progress-query").textContent = `${job.query} (${job.hl}/${job.gl})`;
+  $("live-cancel").hidden = job.status !== "queued";
+  $("live-cancel").disabled = false;
+  updateElapsedText();
+  if (job.status === "resolving") {
+    const count = Number(job.opaque_remaining || 0);
+    $("live-resolving-banner").textContent = `Response captured. Resolving ${count} opaque Google redirect link${count === 1 ? "" : "s"} in the background…`;
+    $("live-resolving-banner").hidden = false;
+  } else {
+    $("live-resolving-banner").hidden = true;
+  }
+}
+async function refreshSidebarRunsSilently(preferredRunId) {
+  try {
+    const data = await api("/api/runs", { offset: 0, limit: PAGE_SIZE });
+    state.runOffset = 0;
+    state.runs = data.items;
+    $("run").replaceChildren();
+    for (const run of state.runs) {
+      const option = element("option", "", `${run.provider || "custom"} · ${run.label || run.run_id} · round ${run.run_index || 1} · ${run.run_id.slice(0, 8)}`);
+      option.value = run.run_id;
+      $("run").append(option);
+    }
+    if (!state.runs.length) $("run").append(element("option", "", "No stored runs"));
+    const target = state.runs.find((r) => r.run_id === preferredRunId) || state.runs[0] || null;
+    if (target) {
+      state.run = target;
+      $("run").value = target.run_id;
+      const listData = await api("/api/queries", { run_id: target.run_id, offset: 0, search: "", limit: PAGE_SIZE });
+      state.offset = 0;
+      $("records").replaceChildren();
+      for (const row of listData.items) {
+        const button = element("button", "record");
+        button.type = "button";
+        const isCurrent = Boolean(state.row && state.row.run_id === target.run_id && state.row.query_id === row.query_id);
+        button.setAttribute("aria-pressed", String(isCurrent));
+        const top = element("div", "record-top");
+        top.append(element("span", "record-id", row.query_id), element("span", "badge", row.aio_status || "unknown"));
+        button.append(top, element("span", "record-query", row.query));
+        button.addEventListener("click", () => selectRecord(row, button));
+        $("records").append(button);
+      }
+      $("list-status").textContent = listData.items.length ? `1–${listData.items.length} responses` : "No matching responses.";
+      $("prev").disabled = true;
+      $("next").disabled = !listData.has_more;
+      $("page").textContent = "Page 1";
+    }
+  } catch {}
+}
+async function loadLiveResponse(runId, queryId, { preserveTab = false, refreshSidebar = false } = {}) {
+  const request = ++state.detailRequest;
+  try {
+    const data = await api("/api/response", { run_id: runId, query_id: queryId });
+    if (request !== state.detailRequest) return;
+    if (refreshSidebar) await refreshSidebarRunsSilently(runId);
+    renderResponse(data, { preserveTab });
+    notice("");
+  } catch (error) {
+    if (request === state.detailRequest && !preserveTab) notice(error.message, true);
+  }
+}
+function renderRecentLiveJobs(items) {
+  live.recent = items;
+  const container = $("live-recent-list");
+  container.replaceChildren();
+  $("live-recent").hidden = !liveToken() || !items.length;
+  $("live-recent-summary").textContent = `Recent live jobs (${items.length})`;
+  for (const job of items) {
+    const item = element("button", "live-job-item");
+    item.type = "button";
+    item.append(
+      element("span", "live-job-query", job.query),
+      element("span", "live-job-meta", `${job.status} · ${job.hl}/${job.gl}${job.query_id ? " · " + job.query_id : ""}`),
+    );
+    item.addEventListener("click", () => {
+      if (["queued", "running", "resolving"].includes(job.status)) {
+        trackLiveJob(job);
+      } else if (job.run_id && job.query_id) {
+        renderLiveProgress(job);
+        loadLiveResponse(job.run_id, job.query_id, { refreshSidebar: true });
+      } else {
+        renderLiveProgress(job);
+        if (job.error_message) notice(job.error_message, true);
+      }
+    });
+    container.append(item);
+  }
+}
+async function loadRecentLiveJobs({ resumeActive = false } = {}) {
+  if (!liveToken()) return;
+  try {
+    const data = await liveFetch("/api/live/jobs?limit=10");
+    const items = array(data.items);
+    renderRecentLiveJobs(items);
+    if (resumeActive && !live.job && items.length && ["queued", "running", "resolving"].includes(items[0].status)) {
+      trackLiveJob(items[0]);
+    }
+  } catch (error) {
+    if (!error.authFailed) notice(error.message, true);
+  }
+}
+function scheduleJobPoll(job) {
+  if (live.pollTimer) { clearTimeout(live.pollTimer); live.pollTimer = null; }
+  if (!["queued", "running", "resolving"].includes(job.status)) {
+    if (live.elapsedTimer) { clearInterval(live.elapsedTimer); live.elapsedTimer = null; }
+    return;
+  }
+  const delay = job.status === "resolving" ? 4000 : 2000;
+  live.pollTimer = setTimeout(() => pollCurrentLiveJob(job.job_id), delay);
+}
+async function pollCurrentLiveJob(jobId) {
+  if (!live.job || live.job.job_id !== jobId || !liveToken()) return;
+  try {
+    const updated = await liveFetch(`/api/live/jobs/${encodeURIComponent(jobId)}`);
+    if (!live.job || live.job.job_id !== jobId) return;
+    renderLiveProgress(updated);
+
+    if (updated.result_ready_at && updated.run_id && updated.query_id && live.renderedReadyJobId !== jobId) {
+      live.renderedReadyJobId = jobId;
+      await loadLiveResponse(updated.run_id, updated.query_id, { preserveTab: false, refreshSidebar: true });
+    } else if (updated.status === "done" && updated.run_id && updated.query_id) {
+      if (state.row && state.row.run_id === updated.run_id && state.row.query_id === updated.query_id) {
+        await loadLiveResponse(updated.run_id, updated.query_id, { preserveTab: true, refreshSidebar: false });
+      }
+    } else if (updated.status === "error") {
+      notice(updated.error_message || "Live scrape failed.", true);
+    }
+
+    if (["done", "error", "cancelled"].includes(updated.status)) {
+      clearLiveTimers();
+      loadRecentLiveJobs();
+      refreshLiveStatus();
+    } else {
+      scheduleJobPoll(updated);
+    }
+  } catch (error) {
+    if (!error.authFailed && live.job?.job_id === jobId) {
+      live.pollTimer = setTimeout(() => pollCurrentLiveJob(jobId), 4000);
+    }
+  }
+}
+function trackLiveJob(job) {
+  clearLiveTimers();
+  live.renderedReadyJobId = null;
+  renderLiveProgress(job);
+  if (job.result_ready_at && job.run_id && job.query_id) {
+    live.renderedReadyJobId = job.job_id;
+    loadLiveResponse(job.run_id, job.query_id, { refreshSidebar: true });
+  }
+  if (["queued", "running", "resolving"].includes(job.status)) {
+    live.elapsedTimer = setInterval(updateElapsedText, 1000);
+    scheduleJobPoll(job);
+  }
+}
+async function initLive() {
+  const data = await refreshLiveStatus();
+  if (!data) return;
+  live.enabled = true;
+  $("live-header-controls").hidden = false;
+  if ($("read-only-badge")) $("read-only-badge").hidden = true;
+  syncLiveAuthUI();
+  if (liveToken()) await loadRecentLiveJobs({ resumeActive: true });
+  live.statusTimer = setInterval(() => {
+    if (document.visibilityState === "visible") refreshLiveStatus();
+  }, 30000);
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") refreshLiveStatus();
+  });
+}
+
+$("live-toggle").addEventListener("click", () => setLivePanelOpen(!live.panelOpen));
+$("live-close").addEventListener("click", () => setLivePanelOpen(false));
+$("live-lock").addEventListener("click", () => {
+  setLiveToken("");
+  clearLiveTimers();
+  live.job = null;
+  live.recent = [];
+  showUnlockError("");
+  syncLiveAuthUI();
+});
+$("live-unlock-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const candidate = $("live-token").value.trim();
+  if (!candidate) return;
+  showUnlockError("");
+  setLiveToken(candidate);
+  $("live-token").value = "";
+  try {
+    const data = await liveFetch("/api/live/jobs?limit=10");
+    syncLiveAuthUI();
+    renderRecentLiveJobs(array(data.items));
+    if (data.items?.length && ["queued", "running", "resolving"].includes(data.items[0].status)) {
+      trackLiveJob(data.items[0]);
+    }
+    $("live-query").focus();
+  } catch (error) {
+    if (!error.authFailed) showUnlockError(error.message);
+  }
+});
+$("live-search-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const query = $("live-query").value.trim();
+  const hl = $("live-hl").value.trim() || "en";
+  const gl = $("live-gl").value.trim().toLowerCase() || "us";
+  const resolve_redirects = $("live-resolve-redirects").checked;
+  if (!query) return;
+  $("live-submit").disabled = true;
+  notice("");
+  try {
+    const created = await liveFetch("/api/live/jobs", {
+      method: "POST",
+      body: { query, hl, gl, resolve_redirects },
+    });
+    $("live-query").value = "";
+    trackLiveJob(created);
+    loadRecentLiveJobs();
+    refreshLiveStatus();
+  } catch (error) {
+    if (!error.authFailed) notice(error.message, true);
+  } finally {
+    $("live-submit").disabled = false;
+  }
+});
+$("live-cancel").addEventListener("click", async () => {
+  if (!live.job || live.job.status !== "queued") return;
+  $("live-cancel").disabled = true;
+  try {
+    const cancelled = await liveFetch(`/api/live/jobs/${encodeURIComponent(live.job.job_id)}/cancel`, { method: "POST" });
+    clearLiveTimers();
+    renderLiveProgress(cancelled);
+    loadRecentLiveJobs();
+    refreshLiveStatus();
+  } catch (error) {
+    if (!error.authFailed) notice(error.message, true);
+    $("live-cancel").disabled = false;
+  }
+});
+
 setArchiveOpen(!archiveBreakpoint.matches);
 loadRuns();
+initLive();

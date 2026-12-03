@@ -5,8 +5,10 @@ No production credentials, Cloudflare account, or external fetches are used.
 """
 import argparse
 import json
+import os
 from pathlib import Path
 import subprocess
+import urllib.request
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -64,6 +66,88 @@ def check_domain_comparison(page, expect):
     expect(page.locator("#preview")).to_be_visible()
 
 
+def check_live_dashboard(args, expect, sync_playwright):
+    env = {**os.environ, "LIVE_FIXTURE": "1"}
+    server = subprocess.Popen(["node", "worker/test/serve-browser-fixture.js"], cwd=ROOT, stdout=subprocess.PIPE, text=True, env=env)
+    try:
+        base = server.stdout.readline().strip()
+        if not base.startswith("http://127.0.0.1:"):
+            raise RuntimeError("Live Worker fixture failed to start")
+        with sync_playwright() as p:
+            browser = p.chromium.launch(executable_path=str(args.browser), headless=True)
+            page = browser.new_page(viewport={"width": 1440, "height": 1000})
+            errors, console_errors, external, unexpected_404 = [], [], [], []
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            page.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" else None)
+            page.on("response", lambda res: unexpected_404.append(res.url) if res.status == 404 and not res.url.endswith("/favicon.ico") else None)
+            page.on("request", lambda request: external.append(request.url) if not request.url.startswith(base) else None)
+            page.goto(base)
+
+            # 1. Offline badge visible when live is enabled and worker heartbeat is stale
+            expect(page.locator("#live-header-controls")).to_be_visible()
+            expect(page.locator("#live-status-badge")).to_have_text("Live: Offline")
+            expect(page.locator("#read-only-badge")).to_be_hidden()
+
+            # 2. Flip synthetic worker online and refresh status
+            urllib.request.urlopen(f"{base}/__fixture/worker-online?online=true").read()
+            page.evaluate("refreshLiveStatus()")
+            expect(page.locator("#live-status-badge")).to_have_text("Live: Online")
+
+            # 3. Open live drawer, verify invalid token triggers 401 re-prompt cleanly
+            page.locator("#live-toggle").click()
+            expect(page.locator("#live-panel")).to_be_visible()
+            page.locator("#live-token").fill("wrong-token")
+            page.locator("#live-unlock-form button[type='submit']").click()
+            expect(page.locator("#live-unlock-error")).to_contain_text("Invalid or expired")
+            assert page.evaluate("sessionStorage.getItem('live_scrape_token')") is None
+
+            # 4. Unlock with valid token -> search form appears, token stored in sessionStorage only
+            page.locator("#live-token").fill("fixture-live-token-0123456789abcdef")
+            page.locator("#live-unlock-form button[type='submit']").click()
+            expect(page.locator("#live-search-form")).to_be_visible()
+            assert page.evaluate("localStorage.getItem('live_scrape_token')") is None
+            assert page.evaluate("sessionStorage.getItem('live_scrape_token')") == "fixture-live-token-0123456789abcdef"
+
+            # 5. Submit live query -> queued -> running -> resolving (immediate display + banner) -> done (resolved links)
+            page.locator("#live-query").fill("live e2e query")
+            page.locator("#live-submit").click()
+            expect(page.locator("#live-progress")).to_be_visible()
+            expect(page.locator("#live-stage-text")).to_have_text("Queued")
+
+            # Wait for Phase-1 resolving state + immediate response render
+            expect(page.locator("#live-resolving-banner")).to_contain_text("Resolving 1 opaque Google redirect link", timeout=10000)
+            expect(page.locator("#response")).to_be_visible()
+            expect(page.locator("#query-title")).to_have_text("live e2e query")
+            expect(page.locator("#aio-content")).to_contain_text("Live captured answer text.")
+
+            # Wait for Phase-2 done state + silent refresh of resolved destination link
+            expect(page.locator("#live-stage-text")).to_have_text("Done", timeout=10000)
+            expect(page.locator("#live-resolving-banner")).to_be_hidden()
+            expect(page.locator("#organic-results h3 a")).to_have_attribute("href", "https://resolved.example/live-destination")
+            expect(page.locator("#live-recent")).to_be_visible()
+
+            # 6. Verify mobile & desktop layout without horizontal overflow
+            for width in (1440, 768, 390, 320):
+                page.set_viewport_size({"width": width, "height": 844})
+                assert not page.evaluate("document.documentElement.scrollWidth > innerWidth"), f"Horizontal overflow at {width}px"
+
+            assert not errors, errors
+            assert not external, external
+            assert not unexpected_404, unexpected_404
+            # Filter out expected browser network errors (intentional 401 token test + /favicon.ico 404)
+            unexpected_console = [msg for msg in console_errors if "401" not in msg and "404" not in msg]
+            assert not unexpected_console, unexpected_console
+            browser.close()
+        print("Worker live-scrape Chromium E2E check passed: offline/online badge, token unlock, queued->running->resolving->done, auto-render, link refresh & responsive layout.")
+    finally:
+        server.terminate()
+        try:
+            server.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            server.kill()
+            server.wait()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--browser", type=Path, default=ROOT / ".playwright/chromium-1248/chrome-linux64/chrome")
@@ -81,6 +165,7 @@ def main():
             page.on("pageerror", lambda error: errors.append(str(error)))
             page.on("request", lambda request: external.append(request.url) if not request.url.startswith(base) else None)
             page.goto(base)
+            expect(page.locator("#live-header-controls")).to_be_hidden()
             expect(page.locator(".record")).to_have_count(50)
             page.locator("#filter-aio").select_option("absent")
             expect(page.locator(".record")).to_have_count(50)
@@ -146,6 +231,7 @@ def main():
         except subprocess.TimeoutExpired:
             server.kill()
             server.wait()
+    check_live_dashboard(args, expect, sync_playwright)
 
 
 if __name__ == "__main__":

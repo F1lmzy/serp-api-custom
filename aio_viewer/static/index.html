@@ -12,7 +12,11 @@
   <header class="app-header">
     <button id="archive-toggle" type="button" aria-controls="archive-sidebar" aria-expanded="true">Hide archive</button>
     <a class="brand" href="/" aria-label="Search Archive home"><span class="brand-icon">S</span>Search Archive</a>
-    <span class="header-note">Supabase response viewer <span class="read-only">Read only</span></span>
+    <div id="live-header-controls" class="live-header-controls" hidden>
+      <span id="live-status-badge" class="live-badge offline" role="status">Live: Offline</span>
+      <button id="live-toggle" type="button" aria-controls="live-panel" aria-expanded="false">Live search</button>
+    </div>
+    <span class="header-note">Supabase response viewer <span id="read-only-badge" class="read-only">Read only</span></span>
   </header>
   <div class="workspace">
     <button id="archive-backdrop" class="archive-backdrop" aria-label="Close archive navigation" hidden></button>
@@ -45,6 +49,63 @@
       <div class="pagination"><button id="prev" disabled>← Previous</button><span id="page"></span><button id="next" disabled>Next →</button></div>
     </aside>
     <main id="main" aria-busy="false" tabindex="-1">
+      <section id="live-panel" class="live-panel" aria-labelledby="live-panel-title" hidden>
+        <div class="live-panel-header">
+          <div>
+            <div class="eyebrow">Live Google AI Overview capture</div>
+            <h2 id="live-panel-title">Run a live search</h2>
+          </div>
+          <div class="live-panel-actions">
+            <button id="live-lock" type="button" class="text-button" hidden>Lock</button>
+            <button id="live-close" type="button" class="text-button">Close</button>
+          </div>
+        </div>
+        <form id="live-unlock-form" class="live-unlock-form">
+          <label for="live-token">Live scrape passphrase (kept in this tab only)</label>
+          <div class="live-unlock-row">
+            <input id="live-token" type="password" autocomplete="off" placeholder="Enter LIVE_SCRAPE_TOKEN" required>
+            <button type="submit" class="live-primary">Unlock</button>
+          </div>
+          <p id="live-unlock-error" class="live-inline-error" role="alert" hidden></p>
+        </form>
+        <form id="live-search-form" class="live-search-form" hidden>
+          <div class="live-query-row">
+            <div class="live-field-grow">
+              <label for="live-query">Google search query</label>
+              <input id="live-query" type="text" maxlength="300" placeholder="e.g. who won the 2026 midterm elections" required>
+            </div>
+            <div class="live-field-small">
+              <label for="live-hl">Language (hl)</label>
+              <input id="live-hl" type="text" value="en" maxlength="16" required>
+            </div>
+            <div class="live-field-small">
+              <label for="live-gl">Country (gl)</label>
+              <input id="live-gl" type="text" value="us" maxlength="2" required>
+            </div>
+          </div>
+          <div class="live-submit-row">
+            <label class="live-checkbox" for="live-resolve-redirects">
+              <input id="live-resolve-redirects" type="checkbox" checked>
+              <span>Resolve redirect links</span>
+            </label>
+            <span id="live-worker-hint" class="muted"></span>
+            <button id="live-submit" type="submit" class="live-primary">Run live search</button>
+          </div>
+        </form>
+        <div id="live-progress" class="live-progress" role="status" hidden>
+          <div class="live-progress-top">
+            <span id="live-stage-text" class="live-stage-text">Queued</span>
+            <span id="live-elapsed" class="live-elapsed">0s</span>
+            <button id="live-cancel" type="button" hidden>Cancel</button>
+          </div>
+          <div id="live-progress-query" class="muted"></div>
+        </div>
+        <details id="live-recent" class="live-recent" hidden>
+          <summary id="live-recent-summary">Recent live jobs</summary>
+          <div id="live-recent-list" class="live-recent-list"></div>
+        </details>
+      </section>
+      <div id="live-resolving-banner" class="notice live-resolving-banner" role="status" hidden></div>
       <div id="notice" role="status" class="notice" hidden></div>
       <div id="welcome" class="welcome"><h1>Inspect a saved search</h1><p>Select a response from the archive to read its AI Overview, trace citations, and inspect organic results</p><span class="muted">Saved data only · No new searches or API credits</span></div>
       <article id="response" hidden>

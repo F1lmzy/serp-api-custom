@@ -11,9 +11,9 @@ Google AIO Scraper is a Python command-line tool for collecting and comparing Go
 - Browse saved responses in a read-only local viewer, or host them as a deliberately public archive on Cloudflare Workers.
 - Use optional DataImpulse proxies, 2Captcha solving and persistent browser sessions.
 
-## Six commands
+## Commands
 
-`pyproject.toml` installs six console commands. The default environment for all of them is `uv run` from the repository directory.
+`pyproject.toml` installs seven console commands. The default environment for all of them is `uv run` from the repository directory.
 
 | Command | What it does | Network use |
 | --- | --- | --- |
@@ -23,6 +23,7 @@ Google AIO Scraper is a Python command-line tool for collecting and comparing Go
 | `google-aio-resolve` | Resolve opaque Google redirect links (ad-hoc or across a saved capture) by observing Google's redirect responses | Google via browser; never downloads destination pages |
 | `google-aio-sql` | Validate shared records, export SQL, optionally upload | Optional Supabase write |
 | `google-aio-web` | Local read-only viewer for stored responses | Supabase reads only |
+| `google-aio-live-worker` | Long-running local Docker queue worker for hosted dashboard live scrapes | Outbound HTTPS to Supabase + Google via browser |
 
 Safe offline commands (`google-aio-export`, `google-aio-compare --scraper-json/--serpapi-json`, `google-aio-sql` without `--upload`) make no Google, SerpAPI or database requests. Live capture can spend SerpAPI, proxy and CAPTCHA credits. Database writes are never retried automatically.
 

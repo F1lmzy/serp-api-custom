@@ -231,6 +231,47 @@ shell command arguments, source files or chat.
 Future pushes to the connected production branch
 trigger Cloudflare builds. Check build results before treating updates as live.
 
+## Optional live scraping (Local Docker worker + Cloudflare queue API)
+
+By default the hosted archive is strictly read-only. You can optionally enable
+authorized live Google AI Overview captures triggered from the dashboard and
+executed by a local Docker container over outbound HTTPS (zero open ports or
+tunnels).
+
+### 1. Apply the live-queue database migration
+
+Apply `supabase/migrations/20261203090000_live_scrape_queue.sql` to your
+Supabase project (rollback available at
+`supabase/rollbacks/20261203090000_live_scrape_queue.sql`). Existing
+`scrape_runs` and `queries` tables require no changes; `service_role` remains
+restricted to `SELECT, INSERT, UPDATE` without `DELETE` or `TRUNCATE`.
+
+### 2. Add optional live-scrape Worker runtime variables & secret
+
+In **Workers & Pages → search-archive → Settings → Variables & Secrets**:
+
+| Name | Type | Default / Example | Purpose |
+| --- | --- | --- | --- |
+| `LIVE_SCRAPE_ENABLED` | Plain text | `"true"` | Master kill switch (omit or `"false"` keeps archive read-only) |
+| `LIVE_SCRAPE_TOKEN` | **Secret/encrypted** | 32+ byte random string | Required `Authorization: Bearer` passphrase for `/api/live/jobs*` |
+| `LIVE_MAX_QUEUE_DEPTH` | Plain text | `"5"` | Max simultaneous `queued` + `running` jobs |
+| `LIVE_MAX_DAILY_JOBS` | Plain text | `"100"` | Max live jobs accepted per UTC day |
+| `LIVE_REQUIRE_ONLINE_WORKER` | Plain text | `"true"` | Return `503` if no local worker heartbeat within 45 seconds |
+
+### 3. Start the local Docker scraper
+
+Ensure `.env` contains `SUPABASE_PROJECT_ID`, `SUPABASE_SECRET_KEY`, and your
+DataImpulse / optional 2Captcha credentials, then run:
+
+```sh
+docker compose up -d --build
+```
+
+The container keeps one warm Playwright Firefox session with a persistent
+profile volume (`aio_firefox_profile`), saves Phase-1 captures immediately into
+a rolling UTC daily `scrape_runs` group, and resolves opaque Google redirect
+links in the background without blocking subsequent searches.
+
 ## Official references
 
 - [Workers Builds configuration](https://developers.cloudflare.com/workers/ci-cd/builds/configuration/)

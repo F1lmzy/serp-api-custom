@@ -7,7 +7,7 @@ import { join, resolve } from "node:path";
 import { Miniflare, convertV4MiniflareOptions } from "miniflare";
 import { ENV, fixtureReader } from "./fixtures.js";
 
-export async function createRuntime() {
+export async function createRuntime({ envOverrides = {}, liveHandler = null } = {}) {
   const output = await mkdtemp(join(tmpdir(), "search-archive-worker-"));
   let mf;
   try {
@@ -15,10 +15,11 @@ export async function createRuntime() {
       cwd: resolve(import.meta.dirname, "../.."), stdio: "pipe", env: { ...process.env, WRANGLER_SEND_METRICS: "false" },
     });
     const reader = fixtureReader(), network = [], assets = [];
+    const bindings = { ...ENV, ...envOverrides };
     const files = { "/": ["index.html", "text/html"], "/app.js": ["app.js", "text/javascript"], "/styles.css": ["styles.css", "text/css"] };
     mf = new Miniflare(convertV4MiniflareOptions({
       rootPath: output, modules: true, scriptPath: join(output, "index.js"), compatibilityDate: "2026-11-17",
-      bindings: ENV,
+      bindings,
       serviceBindings: { ASSETS: async (request) => {
         const path = new URL(request.url).pathname; assets.push(path);
         if (!files[path]) return new Response("Not found", { status: 404 });
@@ -27,9 +28,16 @@ export async function createRuntime() {
       } },
       outboundService: async (request) => {
         const url = new URL(request.url); network.push(url.href);
-        if (url.origin !== `https://${ENV.SUPABASE_PROJECT_ID}.supabase.co` || request.method !== "GET" || request.headers.get("apikey") !== ENV.SUPABASE_SECRET_KEY) throw new Error("Unexpected test outbound request");
+        if (url.origin !== `https://${bindings.SUPABASE_PROJECT_ID}.supabase.co` || request.headers.get("apikey") !== bindings.SUPABASE_SECRET_KEY) {
+          throw new Error("Unexpected test outbound request");
+        }
         const table = url.pathname.replace("/rest/v1/", "");
-        if (!["queries", "scrape_runs"].includes(table)) throw new Error("Unexpected test table");
+        if (["scraper_workers", "scrape_jobs"].includes(table) && liveHandler) {
+          return liveHandler(request, url, table);
+        }
+        if (request.method !== "GET" || !["queries", "scrape_runs"].includes(table)) {
+          throw new Error(`Unexpected test outbound ${request.method} ${table}`);
+        }
         return Response.json(await reader.get(table, Object.fromEntries(url.searchParams)));
       },
     }));

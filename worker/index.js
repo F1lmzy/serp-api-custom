@@ -1,9 +1,10 @@
 import { API_PATHS, apiResponse, SupabaseReader } from "./api.js";
 import { HTTPError, json, secure } from "./http.js";
+import { handleLiveRequest, methodNotAllowed } from "./live.js";
 
 const ASSET_PATHS = new Set(["/", "/app.js", "/styles.css"]);
 
-export function createWorker({ fetcher = globalThis.fetch.bind(globalThis) } = {}) {
+export function createWorker({ fetcher = globalThis.fetch.bind(globalThis), now = () => Date.now() } = {}) {
   return {
     async fetch(request, env) {
       try {
@@ -14,12 +15,16 @@ export function createWorker({ fetcher = globalThis.fetch.bind(globalThis) } = {
         const url = new URL(request.url);
         if (url.hostname !== hostname) throw new HTTPError(403, "This hostname is not enabled for the viewer.");
         if (url.protocol !== "https:") throw new HTTPError(400, "Use HTTPS to access this viewer.");
+
+        if (url.pathname.startsWith("/api/live/")) {
+          const liveResponse = await handleLiveRequest(request, url, env, fetcher, { now });
+          return secure(liveResponse, request.method === "HEAD");
+        }
+
         // Intentionally public: assets and the read-only API require no login.
         // Database credentials remain server-side in SupabaseReader.
         if (!["GET", "HEAD"].includes(request.method)) {
-          const body = JSON.stringify({ error: "Only GET and HEAD are supported." });
-          const headers = { Allow: "GET, HEAD", "Content-Type": "application/json; charset=utf-8" };
-          return secure(new Response(body, { status: 405, headers }));
+          return secure(methodNotAllowed("GET, HEAD"));
         }
         let response;
         if (ASSET_PATHS.has(url.pathname)) {

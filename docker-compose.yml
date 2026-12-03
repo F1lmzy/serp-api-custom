@@ -1,0 +1,22 @@
+services:
+  aio-live-worker:
+    build: .
+    container_name: aio-live-worker
+    init: true
+    restart: unless-stopped
+    shm_size: "1gb"
+    mem_limit: 2g
+    stop_grace_period: 45s
+    env_file:
+      - .env
+    environment:
+      GOOGLE_AIO_BROWSER: firefox
+      GOOGLE_AIO_PROXY: dataimpulse
+      GOOGLE_AIO_PROFILE: /data/profile
+      GOOGLE_AIO_HEADLESS: "1"
+      LIVE_WORKER_ID: local-docker-1
+    volumes:
+      - aio_firefox_profile:/data/profile
+
+volumes:
+  aio_firefox_profile:

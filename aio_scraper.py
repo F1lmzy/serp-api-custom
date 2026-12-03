@@ -896,6 +896,14 @@ def _headless_flag() -> bool:
     return os.getenv("GOOGLE_AIO_HEADLESS", "1") != "0"
 
 
+async def _emit_stage(on_stage, stage: str) -> None:
+    if on_stage is None:
+        return
+    result = on_stage(stage)
+    if asyncio.iscoroutine(result):
+        await result
+
+
 class GoogleAIOScraper:
     """One browser session reused across many searches.
 
@@ -999,17 +1007,20 @@ class GoogleAIOScraper:
             await page.wait_for_timeout(400)
         return _finish_aio_wait(state)
 
-    async def search(self, query: str, hl: str = "en", gl: str = "us") -> dict:
-        """Scrape one query with this session, resolving opaque redirects once."""
+    async def search(self, query: str, hl: str = "en", gl: str = "us", *,
+                     on_stage=None, resolve_redirects: bool = True) -> dict:
+        """Scrape one query with this session, optionally resolving opaque redirects."""
         page = self.page
         url = f"https://www.google.com/search?q={quote_plus(query)}&hl={quote_plus(hl)}&gl={quote_plus(gl)}"
-        attempt = await self._search_attempt(page, url, query, hl, gl)
+        stage_kwargs = {"on_stage": on_stage} if on_stage is not None else {}
+        attempt = await self._search_attempt(page, url, query, hl, gl, **stage_kwargs)
         if _should_reload_aio(attempt):
             print("[scrape] AIO shell seen but empty; retrying the query once", file=sys.stderr)
-            attempt = await self._search_attempt(page, url, query, hl, gl, poll_ms=30000)
+            attempt = await self._search_attempt(page, url, query, hl, gl, poll_ms=30000, **stage_kwargs)
         # After the final attempt only: the discarded reload attempt never
         # pays for resolution, and its budget never delays the reload decision.
-        await resolve_redirect_links(attempt.response, page)
+        if resolve_redirects:
+            await resolve_redirect_links(attempt.response, page)
         return attempt.response
 
     async def _search_once(self, page, url: str, query: str, hl: str, gl: str, poll_ms: int = 20000) -> dict:
@@ -1017,20 +1028,24 @@ class GoogleAIOScraper:
         return (await self._search_attempt(page, url, query, hl, gl, poll_ms)).response
 
     async def _search_attempt(self, page, url: str, query: str, hl: str, gl: str,
-                              poll_ms: int = 20000) -> _SearchAttempt:
+                              poll_ms: int = 20000, on_stage=None) -> _SearchAttempt:
         requested_at = datetime.now(timezone.utc).isoformat()
         stage = "navigation"
         try:
+            await _emit_stage(on_stage, "navigating")
             await page.goto(url, wait_until="domcontentloaded", timeout=self.timeout_ms)
             stage = "page rendering"
             await page.wait_for_timeout(min(1500, self.timeout_ms // 4))
             solver_used: dict = {}
             stage = "challenge handling"
             initial_html = await page.content()
+            if is_challenge_page(initial_html):
+                await _emit_stage(on_stage, "challenge")
             html = await _maybe_solve_challenge(page, page.url, initial_html, self.timeout_ms, solver_used)
             if not html:
                 html = await page.content()
             stage = "AI Overview rendering"
+            await _emit_stage(on_stage, "waiting_aio")
             shell_seen = await self._wait_for_aio_answer(page, poll_ms)
             self._aio_shell_seen = shell_seen  # historical observation, never a recovery input
             more = page.get_by_role("button", name=re.compile("show more ai overview", re.I))
@@ -1040,6 +1055,7 @@ class GoogleAIOScraper:
                 except Exception:
                     pass
                 await page.wait_for_timeout(500)
+            await _emit_stage(on_stage, "extracting")
             html = await _rendered_html(page)
         except (ChallengeDetected, CaptchaSolverError):
             raise
